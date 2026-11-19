@@ -1,0 +1,17 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "libsmb2-python"
+version = "0.1.0"
+description = "Python bindings for libsmb2 (SMB2/3 client library)"
+requires-python = ">=3.9"
+license = { text = "LGPL-2.1-or-later" }
+
+[tool.scikit-build]
+wheel.packages = ["python/libsmb2"]
+sdist.include = ["third_party/libsmb2", "third_party/pybind11"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
