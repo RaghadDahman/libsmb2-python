@@ -1,6 +1,6 @@
 """Integration tests. They need an SMB server, configured with environment variables:
 
-    SMB_SERVER=127.0.0.1 SMB_SHARE=testshare SMB_USER=smb_user SMB_PASSWORD=123456 pytest
+    SMB_SERVER=<host> SMB_SHARE=<share> SMB_USER=<user> SMB_PASSWORD=<password> pytest
 """
 import os
 import uuid
@@ -9,14 +9,16 @@ import pytest
 
 from libsmb2 import Session
 
-SERVER = os.environ.get("SMB_SERVER", "127.0.0.1")
-SHARE = os.environ.get("SMB_SHARE", "testshare")
-USER = os.environ.get("SMB_USER", "smb_user")
-PASSWORD = os.environ.get("SMB_PASSWORD", "123456")
+SERVER = os.environ.get("SMB_SERVER")
+SHARE = os.environ.get("SMB_SHARE", "")
+USER = os.environ.get("SMB_USER", "")
+PASSWORD = os.environ.get("SMB_PASSWORD", "")
 
 
 @pytest.fixture
 def smb():
+    if not SERVER:
+        pytest.skip("set SMB_SERVER, SMB_SHARE, SMB_USER and SMB_PASSWORD to run the live tests")
     with Session() as s:
         try:
             s.connect(SERVER, SHARE, USER, PASSWORD, timeout=5)

@@ -2,10 +2,16 @@
 """Set up, build and test libsmb2-python.
 
   python3 install.py            # checks, submodules, .venv, build, smoke test
-  python3 install.py --test     # also run pytest (uses SMB_* env vars)
+  python3 install.py --test     # also run pytest (live tests need SMB_* env vars)
   python3 install.py --clean    # remove .venv, build dirs, caches first
 """
-import argparse, os, shutil, subprocess, sys, sysconfig, tempfile
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -64,18 +70,13 @@ def main():
 
     # 6. smoke test from a neutral directory
     with tempfile.TemporaryDirectory() as tmp:
-        run([py, "-c",
-             "import libsmb2; print('OK', libsmb2.__file__); libsmb2.Session()"],
-            cwd=tmp)
+        run([py, "-c", "import libsmb2; print('OK', libsmb2.__file__); libsmb2.Session()"], cwd=tmp)
 
     # 7. optional tests against a real server
     if args.test:
-        env = dict(os.environ)
-        env.setdefault("SMB_SERVER", "127.0.0.1")
-        env.setdefault("SMB_SHARE", "testshare")
-        env.setdefault("SMB_USER", "smbuser")
-        env.setdefault("SMB_PASSWORD", "123456")
-        run([py, "-m", "pytest", "-v"], env=env)
+        if "SMB_SERVER" not in os.environ:
+            print("SMB_SERVER is not set: live tests will be skipped (set SMB_SERVER, SMB_SHARE, SMB_USER, SMB_PASSWORD)")
+        run([py, "-m", "pytest", "-v"])
 
     print("\nDone. Activate with:  source .venv/bin/activate")
 

@@ -1,21 +1,133 @@
 # libsmb2-python
 
-Python bindings for [libsmb2](https://github.com/sahlberg/libsmb2), built from upstream libsmb2 (git submodule), no patches.
+Python bindings for [libsmb2](https://github.com/sahlberg/libsmb2), the SMB2/3 client library.
+Built with pybind11 and scikit-build-core. libsmb2 is pinned as a git submodule at an unmodified
+upstream release (v7.0.0) and linked statically, so the wheel has no separate `libsmb2.so`.
+
+* **File helpers**: `read_file`, `write_file`, `stat`, `listdir`, `mkdir`, `rmdir`, `unlink`, `rename`.
+* **Raw requests**: `create` (with create contexts), `close`, `notify` (change notify), `ioctl`, `lock`,
+  `echo`, each blocking or as a cancellable `Request`.
+* **Create contexts**: leases, durable handles, maximal access, query-on-disk-id and more, encoded and
+  decoded in `libsmb2.createctx`.
+
+Platform: Linux and other POSIX systems (the service loop uses `poll(2)`). Python 3.9 or newer.
+
+## Install
+
+```bash
+git clone --recursive git@github.com:<you>/libsmb2-python.git
+cd libsmb2-python
+python3 install.py --test        # checks tools, builds into .venv, runs the tests
+source .venv/bin/activate
+```
+
+`install.py` needs `git`, `cmake`, a C++ compiler and the Python headers
+(`sudo apt install build-essential cmake python3-dev`). Forgot `--recursive`? Run
+`git submodule update --init --recursive`.
+
+Manual install: `pip install .` inside a virtualenv.
+
+## Quick start
 
 ```python
 from libsmb2 import Session
 
 with Session() as s:
-    s.connect("127.0.0.1", "testshare", "smb_user", "123456")
+    s.connect("server.example.com", "share", "user", "password")
     s.write_file("hello.txt", b"hi")
-    print(s.read_file("hello.txt"), s.stat("hello.txt"), s.listdir(""))
+    print(s.read_file("hello.txt"), s.stat("hello.txt")["size"], s.listdir(""))
 ```
 
-Errors are `OSError` (or a subclass such as `FileNotFoundError`). One `Session` per thread.
+Failures raise `OSError` subclasses with a mapped `errno` (`FileNotFoundError`, `PermissionError`, ...).
+Raw requests raise `SMBError`, an `OSError` that also carries `nt_status`.
 
-## Build
+## Raw requests
 
-    git clone --recursive https://github.com/<you>/libsmb2-python
-    cd libsmb2-python
-    pip install .
-    SMB_SERVER=127.0.0.1 SMB_SHARE=testshare SMB_USER=smb_user SMB_PASSWORD=123456 pytest
+```python
+from libsmb2 import Session, constants as C, createctx as X
+import uuid
+
+with Session() as s:
+    s.connect("server.example.com", "share", "user", "password")
+
+    # CREATE with create contexts: ask for a lease and the maximal access
+    key = uuid.uuid4().bytes
+    ctx = (X.ContextBuilder()
+           .lease(key, C.LEASE_READ_CACHING | C.LEASE_HANDLE_CACHING)
+           .maximal_access())
+    h = s.create("data.bin", desired_access=C.GENERIC_READ | C.GENERIC_WRITE,
+                 disposition=C.FILE_OPEN_IF, oplock=C.OPLOCK_LEASE, contexts=ctx)
+    lease = X.decode_lease(X.find_context(h.parse_contexts(), X.LEASE))
+
+    # byte-range lock, then release
+    s.lock(h.file_id, [(0, 100, C.LOCKFLAG_EXCLUSIVE | C.LOCKFLAG_FAIL_IMMEDIATELY)])
+    s.unlock(h.file_id, [(0, 100)])
+
+    # FSCTL / IOCTL
+    resume_key = s.ioctl(h.file_id, 0x00140078, max_output=32)    # FSCTL_SRV_REQUEST_RESUME_KEY
+    s.close(h.file_id)
+
+    # change notify on a directory
+    d = s.open_directory("")
+    for change in s.notify(d.file_id, timeout=30, watch_tree=True):   # [] on timeout
+        print(change.action, change.name)
+    s.close(d.file_id)
+```
+
+### Asynchronous use
+
+Every raw call has an `_async` form that queues the request and returns a `Request`:
+
+```python
+req = s.notify_async(d.file_id, filter=C.NOTIFY_CHANGE_FILE_NAME)
+s.write_file("x.txt", b"1")          # other calls keep working; the notify completes meanwhile
+changes = req.result(timeout=10)     # waits (GIL released); raises SMBError / TimeoutError
+req.cancel()                         # asks the server to cancel; result() then raises STATUS_CANCELLED
+```
+
+Nothing is sent until the session is serviced by `Request.wait()` / `result()`, `Session.wait(id, ms)`
+or `Session.poll(ms)`. To drive it from your own event loop, register `Session.fileno()` with your
+selector and call `poll(0)` when it is readable (or writable while requests are queued).
+
+### Notes
+
+* **One thread per Session.** libsmb2 contexts are not thread safe; a request submitted while another
+  thread is inside `smb2_service` raises `RuntimeError`.
+* **Timeouts.** `connect(timeout=...)` (seconds) applies to every request, including a pending
+  `notify`. Use `timeout=0` (the default) for long watches, or call `set_timeout`.
+* **Notify overflow.** If the server's change buffer overflows you get `NotifyOverflow`; list the
+  directory again.
+* **File paths** may use `/` or `\`; leading separators are dropped; `""` is the share root.
+* **Resilient handles.** `request_resiliency()` sends `FSCTL_LMR_REQUEST_RESILIENCY`. Samba does not
+  implement it (it replies `STATUS_INVALID_DEVICE_REQUEST`). Windows may also reject it: upstream
+  libsmb2 never sends `MaxOutputResponse = 0` for FSCTLs other than `SET_REPARSE_POINT`, and an
+  exact zero is what this FSCTL expects. If that bites you, it needs a small change in upstream
+  `lib/smb2-cmd-ioctl.c`.
+* **Create contexts.** Upstream libsmb2 passes them as raw bytes, so encoding and decoding is done
+  in Python (`libsmb2.createctx`). Contexts not covered by a helper can be added with
+  `ContextBuilder.add(name, payload)`.
+
+## Tests
+
+```bash
+pytest tests/test_createctx.py                     # offline: no server needed
+SMB_SERVER=<host> SMB_SHARE=<share> SMB_USER=<user> SMB_PASSWORD=<password> pytest
+```
+
+`tests/test_basic.py` and `tests/test_async.py` are live tests: they skip unless `SMB_SERVER` is set, and also skip when the server cannot be reached.
+A few tests also skip when the server lacks a feature (leases, resume keys, resiliency).
+
+## Layout
+
+```
+python/libsmb2/      the Python package (API, constants, create-context codec)
+src/_libsmb2.cpp     the pybind11 extension
+third_party/libsmb2  upstream libsmb2 (submodule, unmodified)
+third_party/pybind11 pybind11 (submodule)
+tests/  install.py  CMakeLists.txt  pyproject.toml
+```
+
+## License
+
+libsmb2 is LGPL-2.1-or-later and is linked into the extension module, so this package is distributed
+under the same license.

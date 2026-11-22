@@ -8,6 +8,19 @@ version = "0.1.0"
 description = "Python bindings for libsmb2 (SMB2/3 client library)"
 requires-python = ">=3.9"
 license = { text = "LGPL-2.1-or-later" }
+readme = "README.md"
+keywords = ["smb", "smb2", "smb3", "cifs", "libsmb2"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: C",
+  "Programming Language :: C++",
+  "Operating System :: POSIX",
+  "License :: OSI Approved :: GNU Lesser General Public License v2 or later (LGPLv2+)",
+  "Topic :: System :: Filesystems",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [tool.scikit-build]
 wheel.packages = ["python/libsmb2"]
