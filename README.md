@@ -6,7 +6,8 @@ upstream release (v7.0.0) and linked statically, so the wheel has no separate `l
 
 * **File helpers**: `read_file`, `write_file`, `stat`, `listdir`, `mkdir`, `rmdir`, `unlink`, `rename`.
 * **Raw requests**: `create` (with create contexts), `close`, `notify` (change notify), `ioctl`, `lock`,
-  `echo`, each blocking or as a cancellable `Request`.
+  `echo`, `query_info` / `query_fs_info`, `set_times`, `set_end_of_file`, `set_delete_on_close`,
+  `rename_handle`, `link_handle` and `query_directory`, each blocking or as a cancellable `Request`.
 * **Create contexts**: leases, durable handles, maximal access, query-on-disk-id and more, encoded and
   decoded in `libsmb2.createctx`.
 
@@ -73,6 +74,31 @@ with Session() as s:
         print(change.action, change.name)
     s.close(d.file_id)
 ```
+
+### Handle-based file operations
+
+```python
+h = s.create("report.txt", desired_access=C.GENERIC_READ | C.GENERIC_WRITE | C.DELETE)
+
+info = s.query_info(h.file_id)                         # FILE_ALL_INFORMATION by default
+print(info["end_of_file"], info["name"], libsmb2.unix_from_filetime(info["last_write_time"]))
+print(s.query_fs_info(h.file_id)["total_allocation_units"])
+
+s.set_times(h.file_id, write=1_700_000_000.0)          # None leaves a time unchanged
+s.set_end_of_file(h.file_id, 0)                        # truncate
+s.rename_handle(h.file_id, "archive/report-old.txt")   # needs DELETE access on the handle
+s.close(h.file_id)
+
+d = s.open_directory("archive")
+for e in s.query_directory(d.file_id, "*.txt"):        # pages through the whole directory
+    print(e.name, e.end_of_file, e.file_attributes)
+```
+
+`query_info` accepts only the classes libsmb2 can decode: file BASIC, STANDARD, POSITION, ALL and
+NETWORK_OPEN, and filesystem VOLUME, SIZE, DEVICE, ATTRIBUTE and FULL_SIZE. Anything else raises
+`ValueError`, because libsmb2 would otherwise drop the connection when the reply arrives.
+`set_*` covers basic info (times and attributes), end of file, delete-on-close, rename and hard link.
+Times in results are raw FILETIME values; convert with `unix_from_filetime`.
 
 ### Asynchronous use
 

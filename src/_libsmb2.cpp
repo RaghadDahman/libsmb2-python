@@ -309,6 +309,135 @@ public:
         return enqueue(std::move(p), pdu);
     }
 
+    // ---- QUERY_INFO / SET_INFO / QUERY_DIRECTORY ------------------------------
+    // libsmb2 decodes QUERY_INFO replies and encodes SET_INFO requests as typed
+    // structs, and only for the classes below. Anything else would make libsmb2 fail
+    // the whole connection when the reply arrives, so it is refused up front.
+
+    static bool query_info_supported(uint8_t type, uint8_t cls)
+    {
+        if (type == SMB2_0_INFO_FILE)
+        {
+            return cls == SMB2_FILE_BASIC_INFORMATION || cls == SMB2_FILE_STANDARD_INFORMATION ||
+                   cls == SMB2_FILE_POSITION_INFORMATION || cls == SMB2_FILE_ALL_INFORMATION ||
+                   cls == SMB2_FILE_NETWORK_OPEN_INFORMATION;
+        }
+        if (type == SMB2_0_INFO_FILESYSTEM)
+        {
+            return cls == SMB2_FILE_FS_VOLUME_INFORMATION || cls == SMB2_FILE_FS_SIZE_INFORMATION ||
+                   cls == SMB2_FILE_FS_DEVICE_INFORMATION || cls == SMB2_FILE_FS_ATTRIBUTE_INFORMATION ||
+                   cls == SMB2_FILE_FS_FULL_SIZE_INFORMATION;
+        }
+        return false;
+    }
+
+    uint64_t submit_query_info(const py::bytes& file_id, uint8_t info_type, uint8_t info_class, uint32_t output_len)
+    {
+        require_idle_connected();
+        if (!query_info_supported(info_type, info_class))
+        {
+            throw py::value_error("unsupported info_type/info_class for query_info");
+        }
+        auto p = make_pending(KIND_QUERY_INFO);
+        p->info_type = info_type;
+        p->info_class = info_class;
+        smb2_query_info_request req{};
+        req.info_type = info_type;
+        req.file_info_class = info_class;
+        req.output_buffer_length = output_len;
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_query_info_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    // Times are Windows FILETIME values. 0 leaves a time unchanged and 0xFFFFFFFFFFFFFFFF
+    // stops later operations on this handle from updating it. file_attributes 0 = unchanged.
+    uint64_t submit_set_basic(const py::bytes& file_id, uint64_t creation, uint64_t access, uint64_t write,
+                              uint64_t change, uint32_t file_attributes)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_SET_INFO);
+        smb2_file_basic_info bi{};
+        bi.creation_time = filetime_to_tv(creation);
+        bi.last_access_time = filetime_to_tv(access);
+        bi.last_write_time = filetime_to_tv(write);
+        bi.change_time = filetime_to_tv(change);
+        bi.file_attributes = file_attributes;
+        smb2_set_info_request req{};
+        req.info_type = SMB2_0_INFO_FILE;
+        req.file_info_class = SMB2_FILE_BASIC_INFORMATION;
+        req.input_data = &bi;      // encoded (copied) inside smb2_cmd_set_info_async
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_set_info_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    uint64_t submit_set_eof(const py::bytes& file_id, uint64_t end_of_file)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_SET_INFO);
+        smb2_file_end_of_file_info ei{};
+        ei.end_of_file = end_of_file;
+        smb2_set_info_request req{};
+        req.info_type = SMB2_0_INFO_FILE;
+        req.file_info_class = SMB2_FILE_END_OF_FILE_INFORMATION;
+        req.input_data = &ei;
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_set_info_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    uint64_t submit_set_disposition(const py::bytes& file_id, bool delete_on_close)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_SET_INFO);
+        smb2_file_disposition_info di{};
+        di.delete_pending = delete_on_close ? 1 : 0;
+        smb2_set_info_request req{};
+        req.info_type = SMB2_0_INFO_FILE;
+        req.file_info_class = SMB2_FILE_DISPOSITION_INFORMATION;
+        req.input_data = &di;
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_set_info_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    // Rename (link = false) or hard-link (link = true) an open handle. new_name is relative to
+    // the share root, with backslashes. The handle needs DELETE access to be renamed.
+    uint64_t submit_set_name(const py::bytes& file_id, const std::string& new_name, bool replace_if_exists, bool link)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_SET_INFO);
+        p->path = new_name;
+        smb2_file_rename_info ni{};     // smb2_file_link_info has the same layout
+        ni.replace_if_exist = replace_if_exists ? 1 : 0;
+        ni.file_name = reinterpret_cast<const uint8_t*>(p->path.c_str());
+        smb2_set_info_request req{};
+        req.info_type = SMB2_0_INFO_FILE;
+        req.file_info_class = link ? SMB2_FILE_LINK_INFORMATION : SMB2_FILE_RENAME_INFORMATION;
+        req.input_data = &ni;
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_set_info_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    uint64_t submit_query_dir(const py::bytes& file_id, uint8_t info_class, uint8_t flags, const std::string& pattern,
+                              uint32_t output_len, uint32_t file_index)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_QUERY_DIR);
+        p->path = pattern;
+        smb2_query_directory_request req{};
+        req.file_information_class = info_class;
+        req.flags = flags;
+        req.file_index = file_index;
+        req.output_buffer_length = output_len;
+        req.name = p->path.c_str();
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_query_directory_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
     uint64_t submit_echo()
     {
         require_idle_connected();
@@ -398,7 +527,8 @@ public:
         m_pending.erase(it);
 
         py::dict d;
-        static const char* names[] = {"create", "close", "notify", "ioctl", "lock", "echo", "cancel"};
+        static const char* names[] = {"create", "close", "notify", "ioctl", "lock", "echo", "cancel",
+                                      "query_info", "set_info", "query_directory"};
         d["kind"] = names[p->kind];
         d["status"] = p->status;   // NT status, 0 = success
         d["errno"] = p->status ? nterror_to_errno(p->status) : 0;
@@ -433,6 +563,23 @@ public:
             d["changes"] = changes;
             break;
         }
+        case KIND_QUERY_INFO:
+        {
+            py::dict info;
+            for (const auto& f : p->fields)
+            {
+                info[py::str(f.first)] = f.second;
+            }
+            for (const auto& f : p->text_fields)
+            {
+                info[py::str(f.first)] = py::str(f.second);
+            }
+            d["info"] = info;
+            break;
+        }
+        case KIND_QUERY_DIR:
+            d["buffer"] = py::bytes(p->blob);
+            break;
         default:
             break;
         }
@@ -455,7 +602,8 @@ private:
     smb2_context* m_smb2 = nullptr;
     bool m_connected = false;
 
-    enum Kind { KIND_CREATE, KIND_CLOSE, KIND_NOTIFY, KIND_IOCTL, KIND_LOCK, KIND_ECHO, KIND_CANCEL };
+    enum Kind { KIND_CREATE, KIND_CLOSE, KIND_NOTIFY, KIND_IOCTL, KIND_LOCK, KIND_ECHO, KIND_CANCEL,
+                KIND_QUERY_INFO, KIND_SET_INFO, KIND_QUERY_DIR };
 
     struct Pending
     {
@@ -476,6 +624,10 @@ private:
         uint32_t ctl_code = 0;
         // notify
         std::vector<std::pair<uint32_t, std::string>> changes;
+        // query_info
+        uint8_t info_type = 0, info_class = 0;
+        std::vector<std::pair<std::string, uint64_t>> fields;
+        std::vector<std::pair<std::string, std::string>> text_fields;
     };
 
     std::map<uint64_t, std::unique_ptr<Pending>> m_pending;
@@ -483,6 +635,136 @@ private:
     std::atomic<bool> m_servicing{false};
     bool m_broken = false;
 
+
+    static smb2_timeval filetime_to_tv(uint64_t ft)
+    {
+        smb2_timeval tv;
+        std::memset(&tv, 0, sizeof(tv));
+        if (ft == 0)
+        {
+            return tv;                                  // libsmb2 encodes {0,0} as 0 = unchanged
+        }
+        if (ft == 0xFFFFFFFFFFFFFFFFULL)
+        {
+            tv.tv_sec = 0xffffffff;                     // libsmb2 encodes this as -1
+            tv.tv_usec = 0xffffffff;
+            return tv;
+        }
+        smb2_win_to_timeval(ft, &tv);
+        return tv;
+    }
+
+    static uint64_t tv_to_filetime(const smb2_timeval& t)
+    {
+        smb2_timeval copy = t;
+        return smb2_timeval_to_win(&copy);
+    }
+
+    static void add_basic(Pending* p, const smb2_file_basic_info& b)
+    {
+        p->fields.emplace_back("creation_time", b.creation_time_raw);
+        p->fields.emplace_back("last_access_time", b.last_access_time_raw);
+        p->fields.emplace_back("last_write_time", b.last_write_time_raw);
+        p->fields.emplace_back("change_time", b.change_time_raw);
+        p->fields.emplace_back("file_attributes", b.file_attributes);
+    }
+
+    static void add_standard(Pending* p, const smb2_file_standard_info& st)
+    {
+        p->fields.emplace_back("allocation_size", st.allocation_size);
+        p->fields.emplace_back("end_of_file", st.end_of_file);
+        p->fields.emplace_back("number_of_links", st.number_of_links);
+        p->fields.emplace_back("delete_pending", st.delete_pending);
+        p->fields.emplace_back("directory", st.directory);
+    }
+
+    static void fill_query_info(Pending* p, void* o)
+    {
+        const unsigned key = (static_cast<unsigned>(p->info_type) << 8) | p->info_class;
+        switch (key)
+        {
+        case (SMB2_0_INFO_FILE << 8) | SMB2_FILE_BASIC_INFORMATION:
+            add_basic(p, *static_cast<smb2_file_basic_info*>(o));
+            break;
+        case (SMB2_0_INFO_FILE << 8) | SMB2_FILE_STANDARD_INFORMATION:
+            add_standard(p, *static_cast<smb2_file_standard_info*>(o));
+            break;
+        case (SMB2_0_INFO_FILE << 8) | SMB2_FILE_POSITION_INFORMATION:
+            p->fields.emplace_back("current_byte_offset", static_cast<smb2_file_position_info*>(o)->current_byte_offset);
+            break;
+        case (SMB2_0_INFO_FILE << 8) | SMB2_FILE_ALL_INFORMATION:
+        {
+            auto* a = static_cast<smb2_file_all_info*>(o);
+            add_basic(p, a->basic);
+            add_standard(p, a->standard);
+            p->fields.emplace_back("index_number", a->index_number);
+            p->fields.emplace_back("ea_size", a->ea_size);
+            p->fields.emplace_back("access_flags", a->access_flags);
+            p->fields.emplace_back("current_byte_offset", a->current_byte_offset);
+            p->fields.emplace_back("mode", a->mode);
+            p->fields.emplace_back("alignment_requirement", a->alignment_requirement);
+            p->text_fields.emplace_back("name", a->name ? reinterpret_cast<const char*>(a->name) : "");
+            break;
+        }
+        case (SMB2_0_INFO_FILE << 8) | SMB2_FILE_NETWORK_OPEN_INFORMATION:
+        {
+            auto* n = static_cast<smb2_file_network_open_info*>(o);
+            p->fields.emplace_back("creation_time", tv_to_filetime(n->creation_time));
+            p->fields.emplace_back("last_access_time", tv_to_filetime(n->last_access_time));
+            p->fields.emplace_back("last_write_time", tv_to_filetime(n->last_write_time));
+            p->fields.emplace_back("change_time", tv_to_filetime(n->change_time));
+            p->fields.emplace_back("allocation_size", n->allocation_size);
+            p->fields.emplace_back("end_of_file", n->end_of_file);
+            p->fields.emplace_back("file_attributes", n->file_attributes);
+            break;
+        }
+        case (SMB2_0_INFO_FILESYSTEM << 8) | SMB2_FILE_FS_VOLUME_INFORMATION:
+        {
+            auto* v = static_cast<smb2_file_fs_volume_info*>(o);
+            p->fields.emplace_back("creation_time", tv_to_filetime(v->creation_time));
+            p->fields.emplace_back("volume_serial_number", v->volume_serial_number);
+            p->fields.emplace_back("supports_objects", v->supports_objects);
+            p->text_fields.emplace_back("volume_label", v->volume_label ? reinterpret_cast<const char*>(v->volume_label) : "");
+            break;
+        }
+        case (SMB2_0_INFO_FILESYSTEM << 8) | SMB2_FILE_FS_SIZE_INFORMATION:
+        {
+            auto* z = static_cast<smb2_file_fs_size_info*>(o);
+            p->fields.emplace_back("total_allocation_units", z->total_allocation_units);
+            p->fields.emplace_back("available_allocation_units", z->available_allocation_units);
+            p->fields.emplace_back("sectors_per_allocation_unit", z->sectors_per_allocation_unit);
+            p->fields.emplace_back("bytes_per_sector", z->bytes_per_sector);
+            break;
+        }
+        case (SMB2_0_INFO_FILESYSTEM << 8) | SMB2_FILE_FS_FULL_SIZE_INFORMATION:
+        {
+            auto* z = static_cast<smb2_file_fs_full_size_info*>(o);
+            p->fields.emplace_back("total_allocation_units", z->total_allocation_units);
+            p->fields.emplace_back("caller_available_allocation_units", z->caller_available_allocation_units);
+            p->fields.emplace_back("actual_available_allocation_units", z->actual_available_allocation_units);
+            p->fields.emplace_back("sectors_per_allocation_unit", z->sectors_per_allocation_unit);
+            p->fields.emplace_back("bytes_per_sector", z->bytes_per_sector);
+            break;
+        }
+        case (SMB2_0_INFO_FILESYSTEM << 8) | SMB2_FILE_FS_DEVICE_INFORMATION:
+        {
+            auto* d = static_cast<smb2_file_fs_device_info*>(o);
+            p->fields.emplace_back("device_type", d->device_type);
+            p->fields.emplace_back("characteristics", d->characteristics);
+            break;
+        }
+        case (SMB2_0_INFO_FILESYSTEM << 8) | SMB2_FILE_FS_ATTRIBUTE_INFORMATION:
+        {
+            auto* f = static_cast<smb2_file_fs_attribute_info*>(o);
+            p->fields.emplace_back("filesystem_attributes", f->filesystem_attributes);
+            p->fields.emplace_back("maximum_component_name_length", f->maximum_component_name_length);
+            p->text_fields.emplace_back("filesystem_name", f->filesystem_name ? reinterpret_cast<const char*>(f->filesystem_name) : "");
+            break;
+        }
+        default:
+            break;
+        }
+    }
 
     std::unique_ptr<Pending> make_pending(Kind kind)
     {
@@ -582,6 +864,24 @@ private:
                     {
                         free_smb2_file_notify_change_information(smb2, fnc);
                     }
+                }
+                break;
+            }
+            case KIND_QUERY_INFO:
+            {
+                auto* r = static_cast<smb2_query_info_reply*>(command_data);
+                if (r->output_buffer)
+                {
+                    fill_query_info(p, r->output_buffer);
+                }
+                break;
+            }
+            case KIND_QUERY_DIR:
+            {
+                auto* r = static_cast<smb2_query_directory_reply*>(command_data);
+                if (r->output_buffer && r->output_buffer_length)
+                {
+                    p->blob.assign(reinterpret_cast<const char*>(r->output_buffer), r->output_buffer_length);
                 }
                 break;
             }
@@ -788,6 +1088,17 @@ PYBIND11_MODULE(_libsmb2, m)
              py::arg("max_output"), py::arg("flags"))
         .def("submit_lock", &Session::submit_lock, py::arg("file_id"), py::arg("locks"), py::arg("sequence_number"),
              py::arg("sequence_index"))
+        .def("submit_query_info", &Session::submit_query_info, py::arg("file_id"), py::arg("info_type"),
+             py::arg("info_class"), py::arg("output_len"))
+        .def("submit_set_basic", &Session::submit_set_basic, py::arg("file_id"), py::arg("creation"),
+             py::arg("access"), py::arg("write"), py::arg("change"), py::arg("file_attributes"))
+        .def("submit_set_eof", &Session::submit_set_eof, py::arg("file_id"), py::arg("end_of_file"))
+        .def("submit_set_disposition", &Session::submit_set_disposition, py::arg("file_id"),
+             py::arg("delete_on_close"))
+        .def("submit_set_name", &Session::submit_set_name, py::arg("file_id"), py::arg("new_name"),
+             py::arg("replace_if_exists"), py::arg("link"))
+        .def("submit_query_dir", &Session::submit_query_dir, py::arg("file_id"), py::arg("info_class"),
+             py::arg("flags"), py::arg("pattern"), py::arg("output_len"), py::arg("file_index"))
         .def("submit_echo", &Session::submit_echo)
         .def("submit_cancel", &Session::submit_cancel, py::arg("request_id"))
         .def("is_done", &Session::is_done, py::arg("request_id"))

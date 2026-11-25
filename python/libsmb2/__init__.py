@@ -15,10 +15,13 @@ from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 from . import constants
 from . import createctx
+from . import dirinfo
+from .dirinfo import DirEntry, decode_directory_buffer
 from .constants import *  # noqa: F401,F403  (re-exported for convenience)
 from ._libsmb2 import Session as _Session
 
-__all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "constants", "createctx"]
+__all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry",
+           "decode_directory_buffer", "filetime_from_unix", "unix_from_filetime", "constants", "createctx", "dirinfo"]
 
 
 class SMBError(OSError):
@@ -48,6 +51,19 @@ class CreateResult(_CreateFields):
 
     def parse_contexts(self) -> List[Tuple[bytes, bytes]]:
         return createctx.parse_contexts(self.contexts)
+
+
+_FILETIME_EPOCH = 116444736000000000   # 100 ns ticks between 1601-01-01 and 1970-01-01
+
+
+def filetime_from_unix(seconds: float) -> int:
+    """Unix time (seconds, may be fractional) -> Windows FILETIME. Microsecond resolution, like libsmb2."""
+    return int(round(seconds * 1_000_000)) * 10 + _FILETIME_EPOCH
+
+
+def unix_from_filetime(filetime: int) -> float:
+    """Windows FILETIME -> Unix time in seconds."""
+    return (filetime - _FILETIME_EPOCH) / 10_000_000
 
 
 def _smb_path(path: str) -> str:
@@ -230,6 +246,88 @@ class Session(_Session):
     def unlock(self, file_id: bytes, ranges: Iterable[Tuple[int, int]], *, timeout: Optional[float] = None) -> None:
         """Release byte ranges given as [(offset, length)]."""
         self.lock(file_id, [(o, n, constants.LOCKFLAG_UNLOCK) for o, n in ranges], timeout=timeout)
+
+    # ------------------------------------------------------------------ query / set info
+    def query_info_async(self, file_id: bytes, info_class: int = constants.FILE_ALL_INFORMATION, *,
+                         info_type: int = constants.INFO_FILE, output_len: int = 65536) -> Request:
+        """Queue QUERY_INFO. Only the classes libsmb2 can decode are accepted (ValueError otherwise):
+        INFO_FILE: BASIC, STANDARD, POSITION, ALL, NETWORK_OPEN.
+        INFO_FILESYSTEM: FS_VOLUME, FS_SIZE, FS_DEVICE, FS_ATTRIBUTE, FS_FULL_SIZE."""
+        rid = self.submit_query_info(file_id, info_type, info_class, output_len)
+        return Request(self, rid, lambda r: r["info"])
+
+    def query_info(self, file_id: bytes, info_class: int = constants.FILE_ALL_INFORMATION, *,
+                   info_type: int = constants.INFO_FILE, output_len: int = 65536,
+                   timeout: Optional[float] = None) -> dict:
+        """Blocking QUERY_INFO. Returns a dict of the decoded fields. Times are raw FILETIME values
+        (use unix_from_filetime)."""
+        return self.query_info_async(file_id, info_class, info_type=info_type, output_len=output_len).result(timeout)
+
+    def query_fs_info(self, file_id: bytes, info_class: int = constants.FS_SIZE_INFORMATION, **kw) -> dict:
+        """QUERY_INFO of the share's filesystem (size, volume label, attributes, ...) via any open handle."""
+        return self.query_info(file_id, info_class, info_type=constants.INFO_FILESYSTEM, **kw)
+
+    def set_times(self, file_id: bytes, *, creation: Optional[float] = None, access: Optional[float] = None,
+                  write: Optional[float] = None, change: Optional[float] = None, attributes: int = 0,
+                  timeout: Optional[float] = None) -> None:
+        """SET_INFO basic information. Times are Unix seconds; None leaves a time unchanged;
+        attributes=0 leaves the attributes unchanged. Needs FILE_WRITE_ATTRIBUTES access."""
+        ft = lambda t: 0 if t is None else filetime_from_unix(t)  # noqa: E731
+        rid = self.submit_set_basic(file_id, ft(creation), ft(access), ft(write), ft(change), attributes)
+        Request(self, rid, lambda r: None).result(timeout)
+
+    def set_end_of_file(self, file_id: bytes, size: int, timeout: Optional[float] = None) -> None:
+        """Truncate or extend a file. Needs FILE_WRITE_DATA access."""
+        Request(self, self.submit_set_eof(file_id, size), lambda r: None).result(timeout)
+
+    def set_delete_on_close(self, file_id: bytes, delete: bool = True, timeout: Optional[float] = None) -> None:
+        """Mark the file (or empty directory) for deletion when the last handle closes. Needs DELETE access."""
+        Request(self, self.submit_set_disposition(file_id, delete), lambda r: None).result(timeout)
+
+    def rename_handle(self, file_id: bytes, new_path: str, *, replace: bool = False,
+                      timeout: Optional[float] = None) -> None:
+        """Rename or move the open file or directory. new_path is relative to the share root.
+        The handle must have been opened with DELETE access."""
+        rid = self.submit_set_name(file_id, _smb_path(new_path), replace, False)
+        Request(self, rid, lambda r: None).result(timeout)
+
+    def link_handle(self, file_id: bytes, new_path: str, *, replace: bool = False,
+                    timeout: Optional[float] = None) -> None:
+        """Create a hard link to the open file. Not every server or filesystem supports this."""
+        rid = self.submit_set_name(file_id, _smb_path(new_path), replace, True)
+        Request(self, rid, lambda r: None).result(timeout)
+
+    # ------------------------------------------------------------------ query directory
+    def query_directory_async(self, file_id: bytes, pattern: str = "*", *,
+                              info_class: int = constants.FILE_ID_BOTH_DIRECTORY_INFORMATION, flags: int = 0,
+                              output_len: int = 65536, file_index: int = 0) -> Request:
+        """Queue one QUERY_DIRECTORY call. The Request returns the raw reply buffer
+        (decode with decode_directory_buffer). A directory needs several calls; see query_directory."""
+        rid = self.submit_query_dir(file_id, info_class, flags, pattern, output_len, file_index)
+        return Request(self, rid, lambda r: r["buffer"])
+
+    def query_directory(self, file_id: bytes, pattern: str = "*", *,
+                        info_class: int = constants.FILE_ID_BOTH_DIRECTORY_INFORMATION, skip_dots: bool = True,
+                        output_len: int = 65536, timeout: Optional[float] = None) -> List[DirEntry]:
+        """List a directory handle (see open_directory), following the server's paging until it is done.
+        pattern is a wildcard such as '*' or '*.txt'. '.' and '..' are dropped unless skip_dots=False."""
+        entries: List[DirEntry] = []
+        flags = constants.QUERY_RESTART_SCANS
+        while True:
+            try:
+                buf = self.query_directory_async(file_id, pattern, info_class=info_class, flags=flags,
+                                                 output_len=output_len).result(timeout)
+            except SMBError as e:
+                if e.nt_status in (constants.STATUS_NO_MORE_FILES, constants.STATUS_NO_SUCH_FILE):
+                    break
+                raise
+            if not buf:
+                break
+            entries.extend(decode_directory_buffer(buf, info_class))
+            flags = 0
+        if skip_dots:
+            entries = [e for e in entries if e.name not in (".", "..")]
+        return entries
 
     # ------------------------------------------------------------------ misc
     def echo(self, timeout: Optional[float] = None) -> None:

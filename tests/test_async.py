@@ -6,6 +6,7 @@ Tests skip when the server is unreachable, or when it does not implement a featu
 """
 import os
 import struct
+import time
 import uuid
 
 import pytest
@@ -194,3 +195,82 @@ def test_poll_and_fileno(smb):
             break
     assert done == [rid]
     assert smb.take(rid)["status"] == 0
+
+
+# ----------------------------------------------------------------------------- query / set info
+def test_query_info_file_and_fs(smb, new_file):
+    h = open_file(smb, new_file)
+    try:
+        std = smb.query_info(h.file_id, C.FILE_STANDARD_INFORMATION)
+        assert std["end_of_file"] == 4096 and std["directory"] == 0
+        basic = smb.query_info(h.file_id, C.FILE_BASIC_INFORMATION)
+        assert abs(libsmb2.unix_from_filetime(basic["last_write_time"]) - time.time()) < 3600 * 24
+        full = smb.query_info(h.file_id)                                  # FILE_ALL_INFORMATION
+        assert full["end_of_file"] == 4096 and full["name"].replace("\\", "/").endswith(new_file)
+        fs = smb.query_fs_info(h.file_id, C.FS_SIZE_INFORMATION)
+        assert fs["total_allocation_units"] > 0 and fs["bytes_per_sector"] > 0
+        attrs = smb.query_fs_info(h.file_id, C.FS_ATTRIBUTE_INFORMATION)
+        assert attrs["maximum_component_name_length"] > 0
+    finally:
+        smb.close(h.file_id, timeout=10)
+    with pytest.raises(ValueError):
+        smb.query_info(h.file_id, 0x0F)                                   # class libsmb2 cannot decode
+
+
+def test_set_end_of_file_and_times(smb, new_file):
+    h = open_file(smb, new_file, desired_access=C.GENERIC_READ | C.GENERIC_WRITE | C.FILE_WRITE_ATTRIBUTES)
+    try:
+        smb.set_end_of_file(h.file_id, 100)
+        assert smb.query_info(h.file_id, C.FILE_STANDARD_INFORMATION)["end_of_file"] == 100
+        smb.set_times(h.file_id, write=1600000000.0)
+        got = smb.query_info(h.file_id, C.FILE_BASIC_INFORMATION)
+        assert abs(libsmb2.unix_from_filetime(got["last_write_time"]) - 1600000000.0) < 2
+    finally:
+        smb.close(h.file_id, timeout=10)
+
+
+def test_rename_handle(smb, new_file):
+    new_name = f"renamed_{uuid.uuid4().hex}.txt"
+    h = open_file(smb, new_file, desired_access=C.GENERIC_READ | C.DELETE)
+    try:
+        smb.rename_handle(h.file_id, new_name)
+    finally:
+        smb.close(h.file_id, timeout=10)
+    try:
+        d = smb.open_directory("")
+        try:
+            names = {e.name for e in smb.query_directory(d.file_id, "*")}
+        finally:
+            smb.close(d.file_id, timeout=10)
+        assert new_name in names and new_file not in names
+    finally:
+        try:
+            smb.unlink(new_name)
+        except OSError:
+            pass
+
+
+def test_delete_on_close(smb):
+    name = f"d_{uuid.uuid4().hex}.txt"
+    h = smb.create(name, desired_access=C.GENERIC_WRITE | C.DELETE, disposition=C.FILE_CREATE, timeout=10)
+    smb.set_delete_on_close(h.file_id)
+    assert smb.query_info(h.file_id, C.FILE_STANDARD_INFORMATION)["delete_pending"] == 1
+    smb.close(h.file_id, timeout=10)
+    with pytest.raises(FileNotFoundError):
+        smb.create(name, timeout=10)
+
+
+def test_query_directory_lists_file_with_size(smb, new_file):
+    d = smb.open_directory("")
+    try:
+        entries = {e.name: e for e in smb.query_directory(d.file_id, "*")}
+        assert entries[new_file].end_of_file == 4096
+        assert "." not in entries and ".." not in entries
+        assert any(e.name == "." for e in smb.query_directory(d.file_id, "*", skip_dots=False))
+        only = smb.query_directory(d.file_id, new_file)
+        assert [e.name for e in only] == [new_file]
+        names = smb.query_directory(d.file_id, "*", info_class=C.FILE_NAMES_INFORMATION)
+        assert new_file in {e.name for e in names}
+        assert smb.query_directory(d.file_id, "no_such_" + uuid.uuid4().hex) == []
+    finally:
+        smb.close(d.file_id, timeout=10)
