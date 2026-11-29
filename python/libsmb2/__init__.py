@@ -9,6 +9,8 @@ Two levels of API on one Session:
 A Session is not thread safe: use one per thread.
 """
 import errno as _errno
+import io as _io
+from collections import deque as _deque
 import struct as _struct
 from collections import namedtuple as _namedtuple
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
@@ -16,11 +18,13 @@ from typing import Iterable, List, Optional, Sequence, Tuple, Union
 from . import constants
 from . import createctx
 from . import dirinfo
+from . import files
+from .files import SMBFile
 from .dirinfo import DirEntry, decode_directory_buffer
 from .constants import *  # noqa: F401,F403  (re-exported for convenience)
 from ._libsmb2 import Session as _Session
 
-__all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry",
+__all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
            "decode_directory_buffer", "filetime_from_unix", "unix_from_filetime", "constants", "createctx", "dirinfo"]
 
 
@@ -135,7 +139,10 @@ class Request:
                 raise TimeoutError("request did not complete in time")
             self._result = self._session.take(self._id)
             self._taken = True
-        r = self._result
+        return self._finish(self._result)
+
+    def _finish(self, r: dict):
+        """Turn a taken result dict into the value, or raise the matching SMBError."""
         if r["status"] != 0:
             _raise(r)
         return self._convert(r)
@@ -243,9 +250,12 @@ class Session(_Session):
     def lock(self, file_id: bytes, locks: Iterable[Tuple[int, int, int]], *, timeout: Optional[float] = None, **kw) -> None:
         self.lock_async(file_id, locks, **kw).result(timeout)
 
+    def unlock_async(self, file_id: bytes, ranges: Iterable[Tuple[int, int]]) -> Request:
+        return self.lock_async(file_id, [(o, n, constants.LOCKFLAG_UNLOCK) for o, n in ranges])
+
     def unlock(self, file_id: bytes, ranges: Iterable[Tuple[int, int]], *, timeout: Optional[float] = None) -> None:
         """Release byte ranges given as [(offset, length)]."""
-        self.lock(file_id, [(o, n, constants.LOCKFLAG_UNLOCK) for o, n in ranges], timeout=timeout)
+        self.unlock_async(file_id, ranges).result(timeout)
 
     # ------------------------------------------------------------------ query / set info
     def query_info_async(self, file_id: bytes, info_class: int = constants.FILE_ALL_INFORMATION, *,
@@ -267,35 +277,49 @@ class Session(_Session):
         """QUERY_INFO of the share's filesystem (size, volume label, attributes, ...) via any open handle."""
         return self.query_info(file_id, info_class, info_type=constants.INFO_FILESYSTEM, **kw)
 
-    def set_times(self, file_id: bytes, *, creation: Optional[float] = None, access: Optional[float] = None,
-                  write: Optional[float] = None, change: Optional[float] = None, attributes: int = 0,
-                  timeout: Optional[float] = None) -> None:
-        """SET_INFO basic information. Times are Unix seconds; None leaves a time unchanged;
-        attributes=0 leaves the attributes unchanged. Needs FILE_WRITE_ATTRIBUTES access."""
+    def set_times_async(self, file_id: bytes, *, creation: Optional[float] = None, access: Optional[float] = None,
+                        write: Optional[float] = None, change: Optional[float] = None,
+                        attributes: int = 0) -> Request:
         ft = lambda t: 0 if t is None else filetime_from_unix(t)  # noqa: E731
         rid = self.submit_set_basic(file_id, ft(creation), ft(access), ft(write), ft(change), attributes)
-        Request(self, rid, lambda r: None).result(timeout)
+        return Request(self, rid, lambda r: None)
+
+    def set_times(self, file_id: bytes, *, timeout: Optional[float] = None, **kw) -> None:
+        """SET_INFO basic information. Keyword arguments creation, access, write and change are Unix seconds;
+        None leaves a time unchanged. attributes=0 leaves the attributes unchanged.
+        Needs FILE_WRITE_ATTRIBUTES access."""
+        self.set_times_async(file_id, **kw).result(timeout)
+
+    def set_end_of_file_async(self, file_id: bytes, size: int) -> Request:
+        return Request(self, self.submit_set_eof(file_id, size), lambda r: None)
 
     def set_end_of_file(self, file_id: bytes, size: int, timeout: Optional[float] = None) -> None:
         """Truncate or extend a file. Needs FILE_WRITE_DATA access."""
-        Request(self, self.submit_set_eof(file_id, size), lambda r: None).result(timeout)
+        self.set_end_of_file_async(file_id, size).result(timeout)
+
+    def set_delete_on_close_async(self, file_id: bytes, delete: bool = True) -> Request:
+        return Request(self, self.submit_set_disposition(file_id, delete), lambda r: None)
 
     def set_delete_on_close(self, file_id: bytes, delete: bool = True, timeout: Optional[float] = None) -> None:
         """Mark the file (or empty directory) for deletion when the last handle closes. Needs DELETE access."""
-        Request(self, self.submit_set_disposition(file_id, delete), lambda r: None).result(timeout)
+        self.set_delete_on_close_async(file_id, delete).result(timeout)
+
+    def rename_handle_async(self, file_id: bytes, new_path: str, *, replace: bool = False) -> Request:
+        return Request(self, self.submit_set_name(file_id, _smb_path(new_path), replace, False), lambda r: None)
 
     def rename_handle(self, file_id: bytes, new_path: str, *, replace: bool = False,
                       timeout: Optional[float] = None) -> None:
         """Rename or move the open file or directory. new_path is relative to the share root.
         The handle must have been opened with DELETE access."""
-        rid = self.submit_set_name(file_id, _smb_path(new_path), replace, False)
-        Request(self, rid, lambda r: None).result(timeout)
+        self.rename_handle_async(file_id, new_path, replace=replace).result(timeout)
+
+    def link_handle_async(self, file_id: bytes, new_path: str, *, replace: bool = False) -> Request:
+        return Request(self, self.submit_set_name(file_id, _smb_path(new_path), replace, True), lambda r: None)
 
     def link_handle(self, file_id: bytes, new_path: str, *, replace: bool = False,
                     timeout: Optional[float] = None) -> None:
         """Create a hard link to the open file. Not every server or filesystem supports this."""
-        rid = self.submit_set_name(file_id, _smb_path(new_path), replace, True)
-        Request(self, rid, lambda r: None).result(timeout)
+        self.link_handle_async(file_id, new_path, replace=replace).result(timeout)
 
     # ------------------------------------------------------------------ query directory
     def query_directory_async(self, file_id: bytes, pattern: str = "*", *,
@@ -329,7 +353,169 @@ class Session(_Session):
             entries = [e for e in entries if e.name not in (".", "..")]
         return entries
 
+    # ------------------------------------------------------------------ read / write / flush
+    def read_async(self, file_id: bytes, offset: int, length: int) -> Request:
+        """Queue one READ of at most max_read_size() bytes. The result may be shorter than asked."""
+        return Request(self, self.submit_read(file_id, offset, length), lambda r: r["data"])
+
+    def read(self, file_id: bytes, offset: int, length: int, *, timeout: Optional[float] = None) -> bytes:
+        """One READ request. Returns b'' at end of file. May return fewer bytes than asked: use
+        read_range to get exactly `length` bytes (or up to end of file)."""
+        try:
+            return self.read_async(file_id, offset, length).result(timeout)
+        except SMBError as e:
+            if e.nt_status == constants.STATUS_END_OF_FILE:
+                return b""
+            raise
+
+    def write_async(self, file_id: bytes, offset: int, data: bytes, *, write_through: bool = False) -> Request:
+        """Queue one WRITE of at most max_write_size() bytes. The result is the number of bytes written."""
+        return Request(self, self.submit_write(file_id, offset, bytes(data), 1 if write_through else 0),
+                       lambda r: r["count"])
+
+    def write(self, file_id: bytes, offset: int, data: bytes, *, write_through: bool = False,
+              timeout: Optional[float] = None) -> int:
+        """One WRITE request. May write fewer bytes than given: use write_range to write all of them."""
+        return self.write_async(file_id, offset, data, write_through=write_through).result(timeout)
+
+    def flush_async(self, file_id: bytes) -> Request:
+        return Request(self, self.submit_flush(file_id), lambda r: None)
+
+    def flush(self, file_id: bytes, timeout: Optional[float] = None) -> None:
+        """Ask the server to flush the file to stable storage (needs write access)."""
+        self.flush_async(file_id).result(timeout)
+
+    def io_chunk_sizes(self) -> Tuple[int, int]:
+        """(read, write) request sizes used by read_range and write_range. 1 MiB (or the negotiated
+        maximum) when the server supports multi-credit requests (SMB 2.1 and later), else 64 KiB."""
+        if self.dialect() > 0x0202:
+            return min(self.max_read_size(), 1 << 20), min(self.max_write_size(), 1 << 20)
+        return min(self.max_read_size(), 65536), min(self.max_write_size(), 65536)
+
+    @staticmethod
+    def _drain(inflight) -> None:
+        for req, *_ in inflight:
+            try:
+                req.result()
+            except Exception:
+                pass
+        inflight.clear()
+
+    def read_range(self, file_id: bytes, offset: int, length: int, *, chunk: Optional[int] = None,
+                   window: int = 8, timeout: Optional[float] = None) -> bytes:
+        """Read `length` bytes starting at `offset`, or fewer if the file ends first. The range is split
+        into up to `window` pipelined requests of `chunk` bytes."""
+        if length < 0 or offset < 0:
+            raise ValueError("offset and length must be non-negative")
+        chunk = chunk or self.io_chunk_sizes()[0]
+        end = offset + length
+        out = bytearray()
+        inflight = _deque()
+        next_off = offset
+        at_eof = False
+        try:
+            while True:
+                while not at_eof and len(inflight) < window and next_off < end:
+                    ask = min(chunk, end - next_off)
+                    inflight.append((self.read_async(file_id, next_off, ask), next_off, ask))
+                    next_off += ask
+                if not inflight:
+                    break
+                req, off, ask = inflight.popleft()
+                try:
+                    data = req.result(timeout)
+                except SMBError as e:
+                    if e.nt_status != constants.STATUS_END_OF_FILE:
+                        raise
+                    data = b""
+                if not data:
+                    at_eof = True
+                    self._drain(inflight)
+                    break
+                out += data
+                if len(data) < ask:
+                    # Short read: end of file, or the server caps request size. Later requests were
+                    # for offsets past the gap, so drop them and continue from where the data stopped.
+                    self._drain(inflight)
+                    next_off = off + len(data)
+                    chunk = max(len(data), 4096)
+        except BaseException:
+            self._drain(inflight)
+            raise
+        return bytes(out)
+
+    def write_range(self, file_id: bytes, offset: int, data: bytes, *, chunk: Optional[int] = None,
+                    window: int = 8, write_through: bool = False, timeout: Optional[float] = None) -> int:
+        """Write all of `data` at `offset` using up to `window` pipelined requests. Returns len(data)."""
+        data = bytes(data)
+        total = len(data)
+        chunk = chunk or self.io_chunk_sizes()[1]
+        inflight = _deque()
+        next_pos = 0
+        try:
+            while next_pos < total or inflight:
+                while len(inflight) < window and next_pos < total:
+                    n = min(chunk, total - next_pos)
+                    inflight.append((self.write_async(file_id, offset + next_pos, data[next_pos:next_pos + n],
+                                                      write_through=write_through), next_pos, n))
+                    next_pos += n
+                req, at, n = inflight.popleft()
+                count = req.result(timeout)
+                if count < n:
+                    if count == 0:
+                        raise SMBError(_errno.EIO, "server wrote 0 bytes")
+                    # Short write: resend the rest from where it stopped, with smaller requests.
+                    self._drain(inflight)
+                    next_pos = at + count
+                    chunk = max(count, 4096)
+        except BaseException:
+            self._drain(inflight)
+            raise
+        return total
+
+    # ------------------------------------------------------------------ open()
+    def open(self, path: str, mode: str = "rb", buffering: int = -1, encoding: Optional[str] = None,
+             errors: Optional[str] = None, newline: Optional[str] = None, *,
+             share_access: int = constants.FILE_SHARE_ALL, contexts=None):
+        """Open a remote file like the builtin open(). Modes: r, w, a, x, each with optional + and b/t.
+
+            with s.open("log.txt", "a") as f:
+                f.write("hello\n")
+            with s.open("big.bin", "rb") as f:
+                shutil.copyfileobj(f, out)
+
+        buffering=0 returns the unbuffered SMBFile (binary only); otherwise it is wrapped in a buffered
+        reader/writer sized to the request size, and in a TextIOWrapper for text modes. `file.file_id`
+        (on the raw object: `f.raw.file_id` when buffered) gives the handle for raw requests."""
+        kind, readable, writable, binary = files.parse_mode(mode)
+        if buffering == 0 and not binary:
+            raise ValueError("can't have unbuffered text I/O")
+        h = self.create(path, desired_access=files.access_for(readable, writable), share_access=share_access,
+                        disposition=files.DISPOSITION[kind], options=constants.FILE_NON_DIRECTORY_FILE,
+                        contexts=contexts)
+        try:
+            raw = SMBFile(self, h.file_id, name=path, mode=mode, readable=readable, writable=writable,
+                          append=(kind == "a"))
+        except BaseException:
+            self.close(h.file_id)
+            raise
+        if buffering == 0:
+            return raw
+        size = buffering if buffering > 1 else self.io_chunk_sizes()[0]
+        if readable and writable:
+            buffered = _io.BufferedRandom(raw, size)
+        elif writable:
+            buffered = _io.BufferedWriter(raw, size)
+        else:
+            buffered = _io.BufferedReader(raw, size)
+        if binary:
+            return buffered
+        return _io.TextIOWrapper(buffered, encoding, errors, newline, line_buffering=(buffering == 1))
+
     # ------------------------------------------------------------------ misc
+    def echo_async(self) -> Request:
+        return Request(self, self.submit_echo(), lambda r: None)
+
     def echo(self, timeout: Optional[float] = None) -> None:
         """Round trip to the server (keep-alive)."""
-        Request(self, self.submit_echo(), lambda r: None).result(timeout)
+        self.echo_async().result(timeout)

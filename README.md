@@ -100,7 +100,43 @@ NETWORK_OPEN, and filesystem VOLUME, SIZE, DEVICE, ATTRIBUTE and FULL_SIZE. Anyt
 `set_*` covers basic info (times and attributes), end of file, delete-on-close, rename and hard link.
 Times in results are raw FILETIME values; convert with `unix_from_filetime`.
 
-### Asynchronous use
+### File objects
+
+`Session.open()` returns a normal Python file object (`io.RawIOBase`, wrapped in `Buffered*` or
+`TextIOWrapper` as the mode requires), so `shutil`, `csv`, `json`, `pickle` and friends just work:
+
+```python
+with s.open("logs/app.log", "a", encoding="utf-8") as f:
+    f.write("started\n")
+with s.open("big.bin", "rb") as f:
+    f.seek(1024); chunk = f.read(4096)
+```
+
+Modes `r w a x` with `+`, `b` and text options work as in `open()`. Reads and writes are pipelined and
+use multi-credit requests on SMB 2.1+. For one-off ranges use `read_range(file_id, offset, length)` and
+`write_range(file_id, offset, data)`. `f.file_id` gives the handle for raw calls.
+
+### asyncio
+
+```python
+import asyncio
+from libsmb2.aio import AsyncSession
+
+async def main():
+    async with AsyncSession() as s:
+        await s.connect("server", "share", "user", "password")
+        await asyncio.gather(*(s.echo() for _ in range(10)))     # requests run concurrently
+        data = await s.read_file("report.txt")
+        async for changes in s.watch((await s.open_directory("")).file_id):
+            print(changes)                                        # None = overflow, re-list
+
+asyncio.run(main())
+```
+
+The session socket is registered with the running event loop; `connect()` runs in a worker thread.
+Cancelling a task (or `asyncio.wait_for`) sends an SMB2 CANCEL. Use one session from one loop.
+
+### Callback-free raw async
 
 Every raw call has an `_async` form that queues the request and returns a `Request`:
 
@@ -140,7 +176,8 @@ pytest tests/test_createctx.py                     # offline: no server needed
 SMB_SERVER=<host> SMB_SHARE=<share> SMB_USER=<user> SMB_PASSWORD=<password> pytest
 ```
 
-`tests/test_basic.py` and `tests/test_async.py` are live tests: they skip unless `SMB_SERVER` is set, and also skip when the server cannot be reached.
+`tests/test_basic.py`, `test_async.py`, `test_files.py` and `test_aio.py` are live tests: they skip unless `SMB_SERVER` is set, and also skip when the server cannot be reached.
+The `live-tests` GitHub workflow runs them all against a Samba server on the CI runner.
 A few tests also skip when the server lacks a feature (leases, resume keys, resiliency).
 
 ## Layout

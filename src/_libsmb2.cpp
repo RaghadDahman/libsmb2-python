@@ -438,6 +438,69 @@ public:
         return enqueue(std::move(p), pdu);
     }
 
+    // ---- READ / WRITE / FLUSH on an open handle --------------------------------
+    // One request moves at most max_read_size()/max_write_size() bytes, and a server without
+    // multi-credit support answers with at most 64 KiB, so replies can be shorter than asked.
+    // The Python layer loops over short reads and writes.
+
+    uint64_t submit_read(const py::bytes& file_id, uint64_t offset, uint32_t length)
+    {
+        require_idle_connected();
+        if (length == 0 || length > smb2_get_max_read_size(m_smb2))
+        {
+            throw py::value_error("read length must be between 1 and max_read_size()");
+        }
+        auto p = make_pending(KIND_READ);
+        p->keep.assign(length, '\0');      // libsmb2 reads straight into this buffer
+        smb2_read_request req{};
+        req.length = length;
+        req.offset = offset;
+        req.buf = reinterpret_cast<uint8_t*>(&p->keep[0]);
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_read_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    uint64_t submit_write(const py::bytes& file_id, uint64_t offset, const py::bytes& data, uint32_t flags)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_WRITE);
+        p->keep = std::string(data);       // libsmb2 does not copy it: keep it alive until sent
+        if (p->keep.empty() || p->keep.size() > smb2_get_max_write_size(m_smb2))
+        {
+            throw py::value_error("write size must be between 1 and max_write_size()");
+        }
+        smb2_write_request req{};
+        req.length = static_cast<uint32_t>(p->keep.size());
+        req.offset = offset;
+        req.buf = reinterpret_cast<const uint8_t*>(p->keep.data());
+        req.flags = flags;
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_write_async(m_smb2, &req, 0, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    uint64_t submit_flush(const py::bytes& file_id)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_FLUSH);
+        smb2_flush_request req{};
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_flush_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    uint32_t max_read_size() const { require_context(); return smb2_get_max_read_size(m_smb2); }
+    uint32_t max_write_size() const { require_context(); return smb2_get_max_write_size(m_smb2); }
+    uint16_t dialect() const { require_context(); return smb2_get_dialect(m_smb2); }
+
+    // poll(2) event mask libsmb2 currently wants (POLLIN, plus POLLOUT while data is queued).
+    int events() const
+    {
+        require_connected();
+        return static_cast<int>(smb2_which_events(m_smb2));
+    }
+
     uint64_t submit_echo()
     {
         require_idle_connected();
@@ -528,7 +591,7 @@ public:
 
         py::dict d;
         static const char* names[] = {"create", "close", "notify", "ioctl", "lock", "echo", "cancel",
-                                      "query_info", "set_info", "query_directory"};
+                                      "query_info", "set_info", "query_directory", "read", "write", "flush"};
         d["kind"] = names[p->kind];
         d["status"] = p->status;   // NT status, 0 = success
         d["errno"] = p->status ? nterror_to_errno(p->status) : 0;
@@ -580,6 +643,12 @@ public:
         case KIND_QUERY_DIR:
             d["buffer"] = py::bytes(p->blob);
             break;
+        case KIND_READ:
+            d["data"] = py::bytes(p->keep.data(), p->count);
+            break;
+        case KIND_WRITE:
+            d["count"] = p->count;
+            break;
         default:
             break;
         }
@@ -603,7 +672,7 @@ private:
     bool m_connected = false;
 
     enum Kind { KIND_CREATE, KIND_CLOSE, KIND_NOTIFY, KIND_IOCTL, KIND_LOCK, KIND_ECHO, KIND_CANCEL,
-                KIND_QUERY_INFO, KIND_SET_INFO, KIND_QUERY_DIR };
+                KIND_QUERY_INFO, KIND_SET_INFO, KIND_QUERY_DIR, KIND_READ, KIND_WRITE, KIND_FLUSH };
 
     struct Pending
     {
@@ -628,6 +697,8 @@ private:
         uint8_t info_type = 0, info_class = 0;
         std::vector<std::pair<std::string, uint64_t>> fields;
         std::vector<std::pair<std::string, std::string>> text_fields;
+        // read / write
+        uint32_t count = 0;
     };
 
     std::map<uint64_t, std::unique_ptr<Pending>> m_pending;
@@ -876,6 +947,15 @@ private:
                 }
                 break;
             }
+            case KIND_READ:
+            {
+                auto* r = static_cast<smb2_read_reply*>(command_data);
+                p->count = std::min<uint32_t>(r->data_length, static_cast<uint32_t>(p->keep.size()));
+                break;
+            }
+            case KIND_WRITE:
+                p->count = static_cast<smb2_write_reply*>(command_data)->count;
+                break;
             case KIND_QUERY_DIR:
             {
                 auto* r = static_cast<smb2_query_directory_reply*>(command_data);
@@ -1099,6 +1179,14 @@ PYBIND11_MODULE(_libsmb2, m)
              py::arg("replace_if_exists"), py::arg("link"))
         .def("submit_query_dir", &Session::submit_query_dir, py::arg("file_id"), py::arg("info_class"),
              py::arg("flags"), py::arg("pattern"), py::arg("output_len"), py::arg("file_index"))
+        .def("submit_read", &Session::submit_read, py::arg("file_id"), py::arg("offset"), py::arg("length"))
+        .def("submit_write", &Session::submit_write, py::arg("file_id"), py::arg("offset"), py::arg("data"),
+             py::arg("flags") = 0)
+        .def("submit_flush", &Session::submit_flush, py::arg("file_id"))
+        .def("max_read_size", &Session::max_read_size)
+        .def("max_write_size", &Session::max_write_size)
+        .def("dialect", &Session::dialect)
+        .def("events", &Session::events)
         .def("submit_echo", &Session::submit_echo)
         .def("submit_cancel", &Session::submit_cancel, py::arg("request_id"))
         .def("is_done", &Session::is_done, py::arg("request_id"))
