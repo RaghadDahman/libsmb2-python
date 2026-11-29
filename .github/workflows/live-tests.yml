@@ -14,7 +14,7 @@ jobs:
       - name: Install and configure Samba
         run: |
           sudo apt-get update
-          sudo apt-get install -y samba
+          sudo apt-get install -y samba smbclient
           sudo mkdir -p /srv/testshare
           sudo chmod 777 /srv/testshare
           sudo useradd -M -s /usr/sbin/nologin ciuser
