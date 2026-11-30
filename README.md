@@ -160,11 +160,10 @@ selector and call `poll(0)` when it is readable (or writable while requests are 
 * **Notify overflow.** If the server's change buffer overflows you get `NotifyOverflow`; list the
   directory again.
 * **File paths** may use `/` or `\`; leading separators are dropped; `""` is the share root.
-* **Resilient handles.** `request_resiliency()` sends `FSCTL_LMR_REQUEST_RESILIENCY`. Samba does not
-  implement it (it replies `STATUS_INVALID_DEVICE_REQUEST`). Windows may also reject it: upstream
-  libsmb2 never sends `MaxOutputResponse = 0` for FSCTLs other than `SET_REPARSE_POINT`, and an
-  exact zero is what this FSCTL expects. If that bites you, it needs a small change in upstream
-  `lib/smb2-cmd-ioctl.c`.
+* **Resilient handles.** `request_resiliency()` sends `FSCTL_LMR_REQUEST_RESILIENCY`. Windows Server
+  accepts it; Samba 4.23.6 answers `STATUS_INVALID_DEVICE_REQUEST` (tested), and the test suite skips it
+  there. Durable handles (`ContextBuilder.durable_v2()` / `reconnect()`) are a separate mechanism that
+  Samba does support.
 * **Create contexts.** Upstream libsmb2 passes them as raw bytes, so encoding and decoding is done
   in Python (`libsmb2.createctx`). Contexts not covered by a helper can be added with
   `ContextBuilder.add(name, payload)`.
