@@ -24,6 +24,10 @@ jobs:
             server min protocol = SMB2
             map to guest = never
             log level = 1
+            durable handles = yes
+            kernel oplocks = no
+            kernel share modes = no
+            posix locking = no
           [testshare]
             path = /srv/testshare
             valid users = ciuser

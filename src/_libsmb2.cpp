@@ -103,6 +103,47 @@ public:
 
     bool connected() const { return m_connected; }
 
+    // The client GUID identifies this client to the server. Durable handles can only be reclaimed by a
+    // later connection that presents the same GUID, so set it (before connect) when you plan to reconnect.
+    py::bytes client_guid() const
+    {
+        require_context();
+        return py::bytes(smb2_get_client_guid(m_smb2), SMB2_GUID_SIZE);
+    }
+
+    void set_client_guid(const py::bytes& guid)
+    {
+        require_context();
+        if (m_connected)
+        {
+            throw std::runtime_error("set the client GUID before connect()");
+        }
+        std::string g = guid;
+        if (g.size() != SMB2_GUID_SIZE)
+        {
+            throw py::value_error("client GUID must be 16 bytes");
+        }
+        smb2_set_client_guid(m_smb2, reinterpret_cast<const uint8_t*>(g.data()));
+    }
+
+    // Close the TCP connection without logoff or tree disconnect, like a network failure. Open durable
+    // handles stay on the server so that a new Session can reclaim them. The Session is unusable afterwards.
+    void abort()
+    {
+        if (!m_smb2)
+        {
+            return;
+        }
+        if (m_servicing)
+        {
+            throw std::runtime_error("session is being serviced by another thread; use one thread per Session");
+        }
+        m_connected = false;
+        // Outstanding requests are completed with an error by the destroy call (m_pending is still alive).
+        smb2_destroy_context(m_smb2);
+        m_smb2 = nullptr;
+    }
+
     py::bytes read_file(const std::string& path)
     {
         require_connected();
@@ -1148,6 +1189,8 @@ PYBIND11_MODULE(_libsmb2, m)
         .def("connect", &Session::connect, py::arg("server"), py::arg("share"), py::arg("user"), py::arg("password"),
              py::arg("domain") = "", py::arg("signing") = true, py::arg("timeout") = 0)
         .def("disconnect", &Session::disconnect)
+        .def_property("client_guid", &Session::client_guid, &Session::set_client_guid)
+        .def("abort", &Session::abort)
         .def_property_readonly("connected", &Session::connected)
         .def("read_file", &Session::read_file, py::arg("path"))
         .def("write_file", &Session::write_file, py::arg("path"), py::arg("data"), py::arg("truncate") = true)
