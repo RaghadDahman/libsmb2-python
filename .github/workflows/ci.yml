@@ -1,0 +1,19 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04          # pinned: ubuntu-latest (26.04) has no Python 3.9
+    strategy:
+      fail-fast: false             # let every Python version report
+      matrix:
+        python: ["3.9", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ".[test]"
+      - name: Offline tests (live tests skip without SMB_SERVER)
+        run: pytest -v

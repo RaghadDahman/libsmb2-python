@@ -1,0 +1,47 @@
+name: live-tests
+# Runs the whole suite, including the live tests, against a real Samba server on the runner.
+on: [push, pull_request]
+jobs:
+  samba:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install and configure Samba
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y samba smbclient
+          sudo mkdir -p /srv/testshare
+          sudo chmod 777 /srv/testshare
+          sudo useradd -M -s /usr/sbin/nologin ciuser
+          printf 'ci-pass\nci-pass\n' | sudo smbpasswd -s -a ciuser
+          sudo tee /etc/samba/smb.conf >/dev/null <<'CONF'
+          [global]
+            server min protocol = SMB2
+            map to guest = never
+            log level = 1
+            durable handles = yes
+            kernel oplocks = no
+            kernel share modes = no
+            posix locking = no
+          [testshare]
+            path = /srv/testshare
+            valid users = ciuser
+            read only = no
+            force user = ciuser
+          CONF
+          sudo systemctl restart smbd
+          sleep 2
+          smbclient -L localhost -U ciuser%ci-pass
+      - run: pip install ".[test]"
+      - name: Full test suite
+        env:
+          SMB_SERVER: 127.0.0.1
+          SMB_SHARE: testshare
+          SMB_USER: ciuser
+          SMB_PASSWORD: ci-pass
+        run: pytest -v
