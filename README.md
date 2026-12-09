@@ -174,6 +174,28 @@ selector and call `poll(0)` when it is readable (or writable while requests are 
   in Python (`libsmb2.createctx`). Contexts not covered by a helper can be added with
   `ContextBuilder.add(name, payload)`.
 
+## Examples
+
+`examples/example.py` demonstrates common `Session` operations on a writable SMB share. Run it from the repository root with the virtual environment activated. Replace the connection values with your own.
+
+```bash
+SMB_SERVER=127.0.0.1 SMB_SHARE=myshare SMB_USER=alice python examples/example.py
+```
+
+## Command-line tools
+
+`utils/` contains small tools built on the `Session` API. They use `smb://[user@]server/share/path` URLs. Set `SMB_USER` or include the username in the URL. The scripts prompt for a password if `SMB_PASSWORD` is unset.
+
+```bash
+python utils/smb-ls.py smb://server/share                       # list the share root
+python utils/smb-ls.py -l -a smb://alice@server/share/docs      # type, size, mtime; include dot files
+python utils/smb-cat.py smb://server/share/docs/notes.txt       # print one or more files
+python utils/smb-stat.py smb://server/share/docs/notes.txt      # type, size, links, inode and times
+python utils/smb-cp.py notes.txt smb://server/share/docs/       # upload; a directory keeps the name
+python utils/smb-cp.py smb://server/share/docs/notes.txt .      # download into the current directory
+python utils/smb-cp.py smb://a/share/f smb://b/backup/f         # share to share
+```
+
 ## Tests
 
 ```bash
@@ -192,6 +214,8 @@ python/libsmb2/      the Python package (API, constants, create-context codec)
 src/_libsmb2.cpp     the pybind11 extension
 third_party/libsmb2  upstream libsmb2 (submodule, unmodified)
 third_party/pybind11 pybind11 (submodule)
+examples/            a walkthrough of the Session API (example.py)
+utils/               command-line tools: smb-ls, smb-cat, smb-stat, smb-cp
 tests/  install.py  CMakeLists.txt  pyproject.toml
 ```
 
